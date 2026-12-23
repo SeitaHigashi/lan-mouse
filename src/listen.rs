@@ -18,11 +18,11 @@ use webrtc_dtls::{
     config::{ClientAuthType::RequireAnyClientCert, Config, ExtendedMasterSecretType},
     conn::DTLSConn,
     crypto::Certificate,
-    listener::listen,
+    listener::DTLSListener,
 };
 use webrtc_util::{Conn, Error, conn::Listener};
 
-use crate::crypto;
+use crate::{crypto, udp_listener::UdpListener};
 
 #[derive(Error, Debug)]
 pub enum ListenerCreationError {
@@ -62,6 +62,11 @@ type VerifyPeerCertificateFn = Arc<
         + Send
         + Sync,
 >;
+
+async fn listen(addr: SocketAddr, cfg: Config) -> Result<DTLSListener, ListenerCreationError> {
+    let listener = UdpListener::bind(addr).await.map_err(Error::from)?;
+    Ok(DTLSListener::new(Arc::new(listener), cfg)?)
+}
 
 impl LanMouseListener {
     pub(crate) async fn new(
@@ -167,7 +172,7 @@ impl LanMouseListener {
                                 }
                                 Err(e) => {
                                     log::warn!("unable to change port: {e}");
-                                    port_changed_tx.send(Err(e.into())).expect("channel closed");
+                                    port_changed_tx.send(Err(e)).expect("channel closed");
                                 }
                             };
                         },

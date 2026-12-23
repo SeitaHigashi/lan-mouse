@@ -144,15 +144,26 @@ impl ListenTask {
     async fn run(mut self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut last_response = HashMap::new();
+        let mut entered = HashMap::new();
         let mut rejected_connections = HashMap::new();
         loop {
             select! {
                 e = self.listener.next() => {match e {
                     Some(ListenEvent::Msg { event, addr }) => {
                         log::trace!("{event} <-<-<-<-<- {addr}");
-                        last_response.insert(addr, Instant::now());
+                        if last_response.insert(addr, Instant::now()).is_none() {
+                            // The peer was only silent for a while. It may still control this
+                            // device, and without its barrier it could not leave anymore.
+                            if let Some(&pos) = entered.get(&addr) {
+                                if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
+                                    log::info!("{addr} is responding again");
+                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
+                                }
+                            }
+                        }
                         match event {
                             ProtoEvent::Enter(pos) => {
+                                entered.insert(addr, pos);
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
                                     log::info!("releasing capture: {addr} entered this device");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
@@ -467,5 +478,82 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto;
+    use std::sync::RwLock;
+    use tokio::{net::UdpSocket, task::LocalSet, time::timeout};
+    use webrtc_dtls::{
+        config::{Config, ExtendedMasterSecretType},
+        conn::DTLSConn,
+        crypto::Certificate,
+    };
+    use webrtc_util::Conn;
+
+    async fn send(conn: &DTLSConn, event: ProtoEvent) {
+        let (buf, len) = event.into();
+        conn.send(&buf[..len]).await.unwrap();
+    }
+
+    /// The peer still controls this device after a pause on the network,
+    /// so it has to get its way back again.
+    #[tokio::test]
+    async fn peer_enters_again_after_timeout() {
+        let test = async {
+            let cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+            let fingerprint = crypto::certificate_fingerprint(&cert);
+            let authorized = HashMap::from([(fingerprint, "peer".to_owned())]);
+
+            let port = {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                socket.local_addr().unwrap().port()
+            };
+            let listener =
+                LanMouseListener::new(port, cert.clone(), Arc::new(RwLock::new(authorized)))
+                    .await
+                    .unwrap();
+            let mut emulation = Emulation::new(
+                Some(input_emulation::Backend::Dummy),
+                listener,
+                Default::default(),
+                None,
+            );
+
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.connect(("127.0.0.1", port)).await.unwrap();
+            let config = Config {
+                certificates: vec![cert],
+                insecure_skip_verify: true,
+                extended_master_secret: ExtendedMasterSecretType::Require,
+                ..Default::default()
+            };
+            let conn = DTLSConn::new(Arc::new(socket), config, true, None)
+                .await
+                .unwrap();
+
+            send(&conn, ProtoEvent::Enter(Position::Left)).await;
+            while !matches!(emulation.event().await, EmulationEvent::Entered { .. }) {}
+            // silence
+            while !matches!(emulation.event().await, EmulationEvent::Disconnected { .. }) {}
+
+            send(&conn, ProtoEvent::Ping).await;
+            let entered = async {
+                loop {
+                    if let EmulationEvent::Entered { pos, .. } = emulation.event().await {
+                        break pos;
+                    }
+                }
+            };
+            let pos = timeout(Duration::from_secs(2), entered).await;
+            assert_eq!(pos.expect("no way back"), lan_mouse_ipc::Position::Left);
+        };
+        LocalSet::new()
+            .run_until(timeout(Duration::from_secs(20), test))
+            .await
+            .expect("timeout");
     }
 }
